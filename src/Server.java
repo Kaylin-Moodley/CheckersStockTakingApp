@@ -1,117 +1,117 @@
 /*
- * Filename: Client.java
+ * Filename: Server.java
  * Author: Kaylin Moodley
- * Description: TCP socket client for the Checkers Stocktaking Application.
- *              Collects product intake details from the console, validates inputs,
- *              sends them to the server, and displays database persistence feedback.
+ * Description: TCP socket server for the Checkers Stocktaking Application.
+ *              Receives product intake records from a connected client, validates
+ *              values, and persists records into a MySQL database via JDBC.
  */
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Scanner;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 
-public class Client {
+public class Server {
 
-    private static final String SERVER_HOST = "localhost";
     private static final int SERVER_PORT = 8000;
     private static final String EXIT_COMMAND = "stop";
 
-    public void runClient() {
-        // Try-with-resources ensures the socket, streams, and scanner close cleanly on exit
+    // Database configuration with environment variable support and local XAMPP/WAMP defaults
+    private static final String DB_URL = System.getenv().getOrDefault(
+            "CHECKERS_DB_URL", "jdbc:mysql://localhost:3306/checkersproducts?useSSL=false&serverTimezone=UTC");
+    private static final String DB_USER = System.getenv().getOrDefault("CHECKERS_DB_USER", "root");
+    private static final String DB_PASSWORD = System.getenv().getOrDefault("CHECKERS_DB_PASSWORD", "");
+
+    private static final String INSERT_PRODUCT_SQL =
+            "INSERT INTO products (prodName, prodType, prodPrice) VALUES (?, ?, ?)";
+
+    /**
+     * Establishes a standard JDBC connection to the MySQL checkersproducts database.
+     */
+    public static Connection getConnection() throws SQLException {
+        return DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+    }
+
+    public void runServer() {
+        System.out.println("Server starting on port " + SERVER_PORT + "...");
+
+        // Try-with-resources guarantees ServerSocket, client Socket, and streams close on exit
         try (
-            Socket socket = new Socket(SERVER_HOST, SERVER_PORT);
-            ObjectOutputStream output = new ObjectOutputStream(socket.getOutputStream());
-            ObjectInputStream input = new ObjectInputStream(socket.getInputStream());
-            Scanner scanner = new Scanner(System.in)
+            ServerSocket serverSocket = new ServerSocket(SERVER_PORT);
+            Socket clientSocket = serverSocket.accept();
+            ObjectOutputStream output = new ObjectOutputStream(clientSocket.getOutputStream());
+            ObjectInputStream input = new ObjectInputStream(clientSocket.getInputStream())
         ) {
-            output.flush(); // Flush stream header immediately so the server's ObjectInputStream doesn't block
-            System.out.println("=== Welcome to Checkers Stocktaking App ===");
-            System.out.println("Type '" + EXIT_COMMAND + "' as the product name to exit.\n");
+            output.flush();
+            System.out.println("Client connected from: " + clientSocket.getInetAddress().getHostAddress());
 
             while (true) {
-                // 1. Read product name and check for exit command immediately
-                System.out.print("Enter Product Name: ");
-                String prodName = scanner.nextLine().trim();
+                // Read incoming product payload in the exact order sent by Client
+                String prodName = (String) input.readObject();
+                String prodType = (String) input.readObject();
+                double prodPrice = (Double) input.readObject();
 
-                if (prodName.equalsIgnoreCase(EXIT_COMMAND)) {
-                    sendShutdownSignal(output);
-                    System.out.println("Exiting Checkers Stocktaking App. Goodbye!");
+                // Check for graceful shutdown command
+                if (EXIT_COMMAND.equalsIgnoreCase(prodName) || EXIT_COMMAND.equalsIgnoreCase(prodType)) {
+                    System.out.println("Shutdown signal received. Server stopping...");
                     break;
                 }
 
-                if (prodName.isEmpty()) {
-                    System.out.println("Error: Product name cannot be empty.\n");
+                System.out.printf("Received -> Name: '%s' | Type: '%s' | Price: R%.2f%n",
+                        prodName, prodType, prodPrice);
+
+                // Validate server-side business rules before hitting the database
+                if (prodName == null || prodName.isBlank() || prodType == null || prodType.isBlank() || prodPrice <= 0) {
+                    output.writeObject("Server says: Invalid product data rejected.");
+                    output.flush();
                     continue;
                 }
 
-                // 2. Read and validate product type/category
-                System.out.print("Enter Product Type: ");
-                String prodType = scanner.nextLine().trim();
-
-                if (prodType.equalsIgnoreCase(EXIT_COMMAND)) {
-                    sendShutdownSignal(output);
-                    System.out.println("Exiting Checkers Stocktaking App. Goodbye!");
-                    break;
-                }
-
-                if (prodType.isEmpty()) {
-                    System.out.println("Error: Product type cannot be empty.\n");
-                    continue;
-                }
-
-                // 3. Read and validate product price safely (handles comma or dot decimals)
-                Double prodPrice = promptForValidPrice(scanner);
-                if (prodPrice == null) {
-                    continue;
-                }
-
-                // 4. Send validated product fields to the server
-                output.writeObject(prodName);
-                output.writeObject(prodType);
-                output.writeObject(prodPrice);
+                // Persist product record and send feedback back to the client
+                String dbResult = saveProductToDatabase(prodName.trim(), prodType.trim(), prodPrice);
+                output.writeObject(dbResult);
                 output.flush();
-
-                // 5. Read and display confirmation message from the server
-                String serverResponse = (String) input.readObject();
-                System.out.println(serverResponse + "\n");
             }
+
+        } catch (EOFException eof) {
+            System.out.println("Client disconnected unexpectedly.");
         } catch (IOException | ClassNotFoundException e) {
-            System.err.println("Client communication error: " + e.getMessage());
+            System.err.println("Server error: " + e.getMessage());
         }
     }
 
     /**
-     * Prompts the user for a numeric price > 0 without crashing on invalid text input.
+     * Inserts a validated product into the MySQL products table using a parameterized query.
      */
-    private Double promptForValidPrice(Scanner scanner) {
-        System.out.print("Enter Product Price (ZAR): ");
-        String rawPrice = scanner.nextLine().trim().replace(',', '.');
-        try {
-            double price = Double.parseDouble(rawPrice);
-            if (price <= 0) {
-                System.out.println("Error: Product price must be greater than 0.\n");
-                return null;
+    private String saveProductToDatabase(String prodName, String prodType, double prodPrice) {
+        try (
+            Connection conn = getConnection();
+            PreparedStatement ps = conn.prepareStatement(INSERT_PRODUCT_SQL)
+        ) {
+            ps.setString(1, prodName);
+            ps.setString(2, prodType);
+            ps.setDouble(3, prodPrice);
+
+            int rowsInserted = ps.executeUpdate();
+            if (rowsInserted > 0) {
+                System.out.println("Database updated: Product saved successfully.");
+                return "Server says: Product '" + prodName + "' has been added to the database.";
             }
-            return price;
-        } catch (NumberFormatException e) {
-            System.out.println("Error: Invalid price format. Please enter a numeric value.\n");
-            return null;
-        }
-    }
+            return "Server says: Error adding product to database.";
 
-    /**
-     * Sends a stop payload matching the server's expected 3-object protocol before closing.
-     */
-    private void sendShutdownSignal(ObjectOutputStream output) throws IOException {
-        output.writeObject(EXIT_COMMAND);
-        output.writeObject(EXIT_COMMAND);
-        output.writeObject(0.0);
-        output.flush();
+        } catch (SQLException e) {
+            System.err.println("Database error: " + e.getMessage());
+            return "Server says: Database error - could not save product.";
+        }
     }
 
     public static void main(String[] args) {
-        new Client().runClient();
+        new Server().runServer();
     }
 }
